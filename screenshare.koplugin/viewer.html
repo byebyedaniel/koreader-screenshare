@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kindle screen share</title>
+<style>
+  :root { color-scheme: dark; --bar: 44px; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #1b1b1d; color: #e6e6e6;
+    font: 14px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #bar { height: var(--bar); display: flex; align-items: center; gap: 8px; padding: 0 10px;
+    background: #111113; border-bottom: 1px solid #2a2a2e; white-space: nowrap; overflow-x: auto; }
+  #status { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  #dot { width: 9px; height: 9px; border-radius: 50%; background: #777; flex: none; }
+  #dot.live { background: #3fb950; } #dot.bad { background: #f85149; }
+  #msg { color: #aaa; overflow: hidden; text-overflow: ellipsis; }
+  .spacer { flex: 1; }
+  button, select { font: inherit; color: inherit; background: #26262a; border: 1px solid #3a3a40;
+    border-radius: 6px; height: 30px; padding: 0 10px; cursor: pointer; }
+  button:hover, select:hover { background: #303036; }
+  #rec.on { background: #b62324; border-color: #da3633; }
+  #stage { height: calc(100% - var(--bar)); display: flex; align-items: center; justify-content: center; padding: 10px; }
+  canvas { max-width: 100%; max-height: 100%; background: #fff; box-shadow: 0 2px 16px #0008; }
+  #recind { color: #ff6b6b; font-weight: 600; font-variant-numeric: tabular-nums; }
+  #recind:not(:empty)::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px;
+    border-radius: 50%; background: #f85149; animation: pulse 1s ease-in-out infinite; vertical-align: -1px; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  body.recording canvas { outline: 3px solid #f85149; outline-offset: 4px; }
+  body.bare #bar { display: none; }
+  body.bare #stage { height: 100%; padding: 0; }
+  body.bare { background: transparent; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <div id="status"><span id="dot"></span><span id="msg">Connecting…</span></div>
+  <span id="recind"></span>
+  <div class="spacer"></div>
+  <select id="quality" title="Full is sharper; Half sends 4x less data">
+    <option value="1">Full quality</option>
+    <option value="2">Half size (faster)</option>
+  </select>
+  <button id="invert" title="Use if the Kindle is in dark mode">Invert</button>
+  <button id="shot" title="Save a PNG of the current screen">Screenshot</button>
+  <button id="rec">● Record</button>
+  <button id="full" title="Fullscreen">⛶</button>
+</div>
+<div id="stage"><canvas id="screen" width="600" height="800"></canvas></div>
+
+<script>
+"use strict";
+const params = new URLSearchParams(location.search);
+if (params.has("bare")) document.body.classList.add("bare");   // for OBS browser sources
+
+const canvas = document.getElementById("screen");
+const ctx = canvas.getContext("2d", { alpha: false });
+const dot = document.getElementById("dot");
+const msg = document.getElementById("msg");
+const qualitySel = document.getElementById("quality");
+const recBtn = document.getElementById("rec");
+
+let scale = Number(params.get("scale") || localStorage.getItem("kss-scale") || 1) === 2 ? 2 : 1;
+qualitySel.value = String(scale);
+let inverted = localStorage.getItem("kss-invert") === "1";
+let version = 0;
+let gray = new Uint8Array(0);      // our copy of the screen, so Invert can redraw everything
+let deviceName = "";
+let updates = 0;
+let lastUpdate = 0;
+let generation = 0;                // bumps when quality changes, to drop stale responses
+
+function setStatus(kind, text) {
+  dot.className = kind;
+  msg.textContent = text;
+}
+
+function resize(w, h) {
+  canvas.width = w; canvas.height = h;
+  gray = new Uint8Array(w * h).fill(255);
+  ctx.fillStyle = inverted ? "#000" : "#fff";
+  ctx.fillRect(0, 0, w, h);
+}
+
+function paint(x, y, w, h) {
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  const W = canvas.width;
+  let i = 0;
+  for (let row = 0; row < h; row++) {
+    let p = (y + row) * W + x;
+    for (let col = 0; col < w; col++, p++, i += 4) {
+      const v = inverted ? 255 - gray[p] : gray[p];
+      d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, x, y);
+}
+
+async function inflate(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function applyFrame(buf) {
+  const dv = new DataView(buf);
+  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+  if (magic !== "KSS1") throw new Error("unexpected response");
+  const newVersion = dv.getUint32(4, true);
+  const w = dv.getUint16(8, true), h = dv.getUint16(10, true);
+  const count = dv.getUint16(12, true);
+  const flags = dv.getUint8(14);
+  if (w !== canvas.width || h !== canvas.height) resize(w, h);
+
+  let payload = new Uint8Array(buf, 15);
+  if (flags & 1) payload = await inflate(payload);
+  const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  let off = 0;
+  for (let n = 0; n < count; n++) {
+    const x = pv.getUint16(off, true), y = pv.getUint16(off + 2, true);
+    const rw = pv.getUint16(off + 4, true), rh = pv.getUint16(off + 6, true);
+    off += 8;
+    for (let row = 0; row < rh; row++) {
+      gray.set(payload.subarray(off + row * rw, off + (row + 1) * rw), (y + row) * w + x);
+    }
+    off += rw * rh;
+    paint(x, y, rw, rh);
+  }
+  if (count > 0) { updates++; lastUpdate = Date.now(); }
+  version = newVersion;
+}
+
+async function loop() {
+  if (!deviceName) {
+    try {
+      const info = await (await fetch("/info", { cache: "no-store" })).json();
+      deviceName = info.device || "Kindle";
+    } catch (e) { /* not fatal */ }
+  }
+  for (;;) {
+    const gen = generation;
+    try {
+      const res = await fetch(`/frame?since=${version}&scale=${scale}`, { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const buf = await res.arrayBuffer();
+      if (gen !== generation) continue;      // quality changed while waiting
+      await applyFrame(buf);
+      setStatus("live", `Live · ${deviceName} · ${canvas.width}×${canvas.height}`);
+    } catch (e) {
+      setStatus("bad", "Disconnected, retrying… (is screen share still on and the Kindle awake?)");
+      version = 0;                            // ask for a full frame when we get back
+      await new Promise(r => setTimeout(r, 1500));
+    }
+  }
+}
+
+qualitySel.onchange = () => {
+  scale = Number(qualitySel.value);
+  localStorage.setItem("kss-scale", String(scale));
+  version = 0; generation++;
+  // The pending long-poll finishes within a few seconds; the next request uses the new size.
+};
+
+function redrawAll() {
+  if (canvas.width && gray.length === canvas.width * canvas.height) paint(0, 0, canvas.width, canvas.height);
+}
+document.getElementById("invert").onclick = () => {
+  inverted = !inverted;
+  localStorage.setItem("kss-invert", inverted ? "1" : "0");
+  redrawAll();
+};
+
+function stamp() {
+  const d = new Date(), p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+function download(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+document.getElementById("shot").onclick = () =>
+  canvas.toBlob(b => download(b, `kindle-${stamp()}.png`), "image/png");
+
+document.getElementById("full").onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.getElementById("stage").requestFullscreen();
+};
+
+// Recording.
+// We copy the live screen onto a separate canvas 30 times a second and record
+// that canvas. Redrawing on every tick guarantees a steady stream of frames
+// even while the e-ink screen sits still (some browsers only emit a new frame
+// when a canvas changes). The ticks come from a Web Worker because browsers
+// slow down ordinary timers when the tab is in the background.
+const recInd = document.getElementById("recind");
+const stage = document.getElementById("stage");
+const recCanvas = document.createElement("canvas");
+const recCtx = recCanvas.getContext("2d", { alpha: false });
+let recorder = null, ticker = null, recStart = 0, chunks = [], recType = "", flip = 0;
+
+function pickType() {
+  const types = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+  return types.find(t => MediaRecorder.isTypeSupported(t)) || "";
+}
+
+function drawRecFrame() {
+  const W = recCanvas.width, H = recCanvas.height;
+  recCtx.fillStyle = inverted ? "#000" : "#fff";
+  recCtx.fillRect(0, 0, W, H);
+  // Fit the live screen (its size can change if you switch quality or rotate).
+  const s = Math.min(W / canvas.width, H / canvas.height);
+  const dw = Math.round(canvas.width * s), dh = Math.round(canvas.height * s);
+  recCtx.drawImage(canvas, (W - dw) >> 1, (H - dh) >> 1, dw, dh);
+  // Nudge one corner pixel invisibly so every tick is a real change.
+  flip ^= 1;
+  recCtx.fillStyle = flip ? "rgba(128,128,128,0.01)" : "rgba(127,127,127,0.01)";
+  recCtx.fillRect(0, 0, 1, 1);
+}
+
+function clock() {
+  const s = Math.floor((Date.now() - recStart) / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function setRecUI(on) {
+  document.body.classList.toggle("recording", on);
+  recBtn.classList.toggle("on", on);
+  recBtn.textContent = on ? "■ Stop recording" : "● Record";
+  recInd.textContent = on ? "REC 0:00" : "";
+}
+
+function stopRecording() {
+  if (ticker) { ticker.terminate(); ticker = null; }
+  if (recorder && recorder.state !== "inactive") recorder.stop();
+}
+
+function startRecording() {
+  if (!window.MediaRecorder || !recCanvas.captureStream) {
+    alert("This browser can't record video. Try Chrome or Edge.");
+    return;
+  }
+  // Video encoders need even dimensions.
+  recCanvas.width = canvas.width & ~1;
+  recCanvas.height = canvas.height & ~1;
+  drawRecFrame();
+
+  recType = pickType();
+  const stream = recCanvas.captureStream(30);
+  chunks = [];
+  try {
+    recorder = new MediaRecorder(stream, recType ? { mimeType: recType, videoBitsPerSecond: 8_000_000 }
+                                                 : { videoBitsPerSecond: 8_000_000 });
+  } catch (e) {
+    alert("Couldn't start recording: " + e.message);
+    return;
+  }
+  recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+  recorder.onerror = e => {
+    alert("Recording failed: " + ((e.error && e.error.message) || "unknown error"));
+    stopRecording();
+  };
+  recorder.onstop = () => {
+    stream.getTracks().forEach(t => t.stop());
+    const type = recorder.mimeType || recType || "video/webm";
+    const ext = type.includes("mp4") ? "mp4" : "webm";
+    if (chunks.length) download(new Blob(chunks, { type }), `kindle-${stamp()}.${ext}`);
+    else alert("The recording came out empty.");
+    recorder = null;
+    setRecUI(false);
+  };
+
+  recorder.start(1000);
+  recStart = Date.now();
+  setRecUI(true);
+
+  const src = "setInterval(() => postMessage(0), 1000 / 30);";
+  ticker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+  ticker.onmessage = () => {
+    recInd.textContent = "REC " + clock();
+    recBtn.textContent = "■ Stop recording (" + clock() + ")";
+    try { drawRecFrame(); } catch (e) { console.error(e); }
+  };
+}
+
+recBtn.onclick = () => (recorder ? stopRecording() : startRecording());
+window.addEventListener("beforeunload", e => { if (recorder) { e.preventDefault(); e.returnValue = ""; } });
+
+loop();
+</script>
+</body>
+</html>
